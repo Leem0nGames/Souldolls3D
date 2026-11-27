@@ -6,6 +6,11 @@ import type {
   StudioDestination,
 } from '../../domain/SpriteStudioLogic.ts';
 import { SOULDOLL_MAX_SHEET_ID } from '../../gfx/SoulDollSheets.ts';
+import {
+  getAllAssigned3DSpeciesIds,
+  initDoll3DStore,
+  onDoll3DRegistryChange,
+} from '../../save/Doll3DStore.ts';
 import { PxButton } from './PxButton.tsx';
 import { PxPanel, PxPanelHeader } from './PxPanel.tsx';
 import { PxTabs, type PxTabItem } from './PxTabs.tsx';
@@ -34,6 +39,16 @@ export const SpriteInspectorView: React.FC<SpriteInspectorViewProps> = ({
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
     QUICK_INSPECTOR_PRESETS[0]?.id ?? 'placeholder-5x5'
   );
+  const [assigned3DCount, setAssigned3DCount] = useState<number>(
+    () => getAllAssigned3DSpeciesIds().length
+  );
+
+  useEffect(() => {
+    void initDoll3DStore();
+    return onDoll3DRegistryChange(() => {
+      setAssigned3DCount(getAllAssigned3DSpeciesIds().length);
+    });
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -57,23 +72,27 @@ export const SpriteInspectorView: React.FC<SpriteInspectorViewProps> = ({
   return (
     <PxPanel
       variant="gold"
-      padding="sm"
+      padding="xs"
       ornate
-      className="w-full max-w-5xl h-[calc(100dvh-0.75rem)] sm:h-[min(92dvh,860px)] mx-auto flex flex-col gap-2 text-porcelain overflow-hidden"
+      className="w-full max-w-6xl h-[calc(100dvh-0.5rem)] sm:h-[min(94dvh,880px)] mx-auto flex flex-col gap-1.5 sm:gap-2 p-1.5 sm:p-3 text-porcelain overflow-hidden"
     >
       <PxPanelHeader
         title="Sprite Studio"
         ornate
-        subtitle={`${ALL_SPECIES_IDS_WITH_ANIMATION.length} animadas · ${SOULDOLL_MAX_SHEET_ID} SoulDolls · ${PROP_ATLAS_REGISTRY.length} props`}
-        className="mb-1 shrink-0"
+        subtitle={
+          <span className="hidden sm:inline">
+            {`${ALL_SPECIES_IDS_WITH_ANIMATION.length} animadas · ${assigned3DCount} en 3D · ${SOULDOLL_MAX_SHEET_ID} SoulDolls · ${PROP_ATLAS_REGISTRY.length} props`}
+          </span>
+        }
+        className="mb-0.5 sm:mb-1 shrink-0"
         right={
           <PxButton
             variant="secondary"
-            size="md"
+            size="sm"
             showSelector={false}
             aria-label="Cerrar Sprite Studio"
             onClick={onClose}
-            className="px-3"
+            className="px-2.5 sm:px-3"
           >
             Cerrar
           </PxButton>
@@ -85,7 +104,7 @@ export const SpriteInspectorView: React.FC<SpriteInspectorViewProps> = ({
         value={destination}
         onChange={setDestination}
         columns={5}
-        size="md"
+        size="sm"
         className="shrink-0"
       />
 
@@ -95,6 +114,10 @@ export const SpriteInspectorView: React.FC<SpriteInspectorViewProps> = ({
             setSelectedSpeciesId(id);
             setSelectedCreationMode(mode ?? 'physical_attack');
             setDestination('create');
+          }}
+          onSelectForRig3D={(id) => {
+            setSelectedSpeciesId(id);
+            setDestination('rig3d');
           }}
           onInspectAnimation={(entry) => {
             setSelectedPresetId(`anim-${entry.speciesId}-${entry.role}`);
@@ -120,7 +143,9 @@ export const SpriteInspectorView: React.FC<SpriteInspectorViewProps> = ({
         />
       )}
 
-      {destination === 'rig3d' && <Rig3DStudioTab />}
+      {destination === 'rig3d' && (
+        <Rig3DStudioTab initialSpeciesId={selectedSpeciesId} />
+      )}
     </PxPanel>
   );
 };

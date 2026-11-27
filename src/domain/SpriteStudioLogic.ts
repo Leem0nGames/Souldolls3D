@@ -16,7 +16,7 @@ import type { SpeciesDef } from './types.ts';
 
 export type StudioDestination = 'catalog' | 'create' | 'inspect' | 'assets' | 'rig3d';
 export type CatalogViewMode = 'front' | 'back' | 'wild';
-export type GrimoireFilter = 'all' | 'animated' | 'wild' | 'pending';
+export type GrimoireFilter = 'all' | 'animated' | 'wild' | 'model3d' | 'pending';
 export type BgMode = 'checker' | 'dark' | 'sand' | 'grey';
 export type ChromaMode = 'green' | 'grey' | 'white' | 'black' | 'none';
 export type StudioSourceKind = 'video' | 'image';
@@ -365,6 +365,7 @@ export interface GrimoireEntryItem {
   hasAnim: boolean;
   hasWildSoul: boolean;
   hasFollowerPet: boolean;
+  has3DModel: boolean;
   wildSoulUrl: string | null;
   followerPetUrl: string | null;
 }
@@ -633,6 +634,7 @@ export function filterGrimoireSpecies(params: {
   filter: GrimoireFilter;
   speciesMap: Record<number, SpeciesDef>;
   registry: readonly SpeciesAnimationEntry[];
+  assigned3DIds?: ReadonlySet<number>;
 }): GrimoireEntryItem[] {
   const q = params.query.trim().toLowerCase().replace(/^#/, '');
   const qNum = Number(q);
@@ -645,11 +647,13 @@ export function filterGrimoireSpecies(params: {
     const hasAnim = anims.length > 0;
     const hasWildSoul = hasWildSoulSprite(id);
     const hasFollowerPet = hasFollowerPetSprite(id);
+    const has3DModel = params.assigned3DIds?.has(id) ?? false;
     const wildSoulUrl = getWildSoulSpriteUrl(id);
     const followerPetUrl = getFollowerPetSpriteUrl(id);
 
     if (params.filter === 'animated' && !hasAnim) continue;
     if (params.filter === 'wild' && !hasWildSoul && !hasFollowerPet) continue;
+    if (params.filter === 'model3d' && !has3DModel) continue;
     if (params.filter === 'pending' && hasAnim && hasWildSoul) continue;
 
     if (q) {
@@ -669,6 +673,7 @@ export function filterGrimoireSpecies(params: {
       hasAnim,
       hasWildSoul,
       hasFollowerPet,
+      has3DModel,
       wildSoulUrl,
       followerPetUrl,
     });

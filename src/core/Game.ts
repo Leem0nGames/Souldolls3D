@@ -24,7 +24,9 @@ import { TouchControls } from '../ui/TouchControls.ts';
 import { UiLayerManager } from '../ui/UiLayerManager.ts';
 import { VesselScreen } from '../ui/VesselScreen.ts';
 import { markBestiaryCaught, markBestiarySeen } from '../domain/Bestiary.ts';
+import { createCreature } from '../domain/Creature.ts';
 import { ES } from '../i18n/es.ts';
+import { initDoll3DStore } from '../save/Doll3DStore.ts';
 import type {
   BattleBiome,
   CreatureInstance,
@@ -199,6 +201,7 @@ export class Game {
       }
     );
 
+    void initDoll3DStore();
     this.applyOptions();
     const params = new URLSearchParams(window.location.search);
     if (params.has('gallery')) {
@@ -206,6 +209,27 @@ export class Game {
       this.battleHud.hide();
       this.battleTransition.hide();
       this.scenes.replace(new GalleryScene(this));
+    } else if (params.has('battle3d')) {
+      const playerSpecies = Math.max(1, Number(params.get('player') || '1') || 1);
+      const enemySpecies = Math.max(1, Number(params.get('enemy') || '4') || 4);
+      const ally = createCreature(playerSpecies, 8, this.rng);
+      const foe = createCreature(enemySpecies, 6, this.rng);
+      this.saveData.party = [ally];
+      this.saveData.flags.starter_chosen = true;
+      this.touchControls.setVisible(false);
+      this.battleHud.hide();
+      this.battleTransition.hide();
+      void initDoll3DStore().then(() => {
+        this.scenes.replace(
+          new BattleScene(this, {
+            enemyParty: [foe],
+            biome: 'meadow',
+            onDone: () => {
+              this.startTitle();
+            },
+          })
+        );
+      });
     } else {
       this.startTitle();
       if (params.has('rig3d')) {

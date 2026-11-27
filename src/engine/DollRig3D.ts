@@ -468,14 +468,31 @@ function buildRiggedDollGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
+export interface CustomRigSetup {
+  skinnedMeshes: THREE.SkinnedMesh[];
+  bonePositions: Record<DollBoneName, readonly [number, number, number]>;
+  bindQuaternions: Partial<Record<DollBoneName, THREE.Quaternion>>;
+  armOutwardBias?: number;
+  handSocketScale?: number;
+  hipsOffsetScale?: number;
+}
+
+const _tmpEuler = new THREE.Euler(0, 0, 0, 'XYZ');
+const _tmpTargetQuat = new THREE.Quaternion();
+
 export class DollRig3D {
   readonly group = new THREE.Group();
   readonly skinnedMesh: THREE.SkinnedMesh;
+  readonly extraSkinnedMeshes: THREE.SkinnedMesh[] = [];
   readonly skeleton: THREE.Skeleton;
   readonly bones: Record<DollBoneName, THREE.Bone>;
   readonly nodes: Record<DollNodeName, THREE.Group>;
   readonly skeletonHelper: THREE.SkeletonHelper;
   private readonly nodeGizmos: THREE.Group[] = [];
+  private readonly restBonePositions: Record<DollBoneName, THREE.Vector3>;
+  private readonly bindBoneQuaternions: Record<DollBoneName, THREE.Quaternion>;
+  private readonly armOutwardBias: number;
+  private readonly hipsOffsetScale: number;
 
   private materials: [
     THREE.MeshStandardMaterial,
@@ -491,17 +508,28 @@ export class DollRig3D {
   private targetAngles: Partial<Record<DollBoneName, [number, number, number]>> = {};
   private targetHipsY = 0;
 
-  constructor(containerId = 'cuerpo_paladin') {
+  constructor(containerId = 'cuerpo_paladin', customSetup?: CustomRigSetup) {
     this.group.name = 'SoulDollRig3D';
+    this.armOutwardBias = customSetup?.armOutwardBias ?? 0;
+    this.hipsOffsetScale = customSetup?.hipsOffsetScale ?? 1;
 
-    // 1. Build bone hierarchy in exact rest pose
+    // 1. Build bone hierarchy in exact rest/bind pose
     const boneList: THREE.Bone[] = [];
     const boneMap = {} as Record<DollBoneName, THREE.Bone>;
+    const restPosMap = {} as Record<DollBoneName, THREE.Vector3>;
+    const bindQuatMap = {} as Record<DollBoneName, THREE.Quaternion>;
 
     for (const spec of DOLL_BONE_SPECS) {
       const bone = new THREE.Bone();
       bone.name = spec.name;
-      bone.position.set(spec.localPos[0], spec.localPos[1], spec.localPos[2]);
+      const pos = customSetup?.bonePositions[spec.name] ?? spec.localPos;
+      bone.position.set(pos[0], pos[1], pos[2]);
+      restPosMap[spec.name] = new THREE.Vector3(pos[0], pos[1], pos[2]);
+
+      const bindQ = customSetup?.bindQuaternions[spec.name]?.clone() ?? new THREE.Quaternion();
+      bone.quaternion.copy(bindQ);
+      bindQuatMap[spec.name] = bindQ;
+
       boneList.push(bone);
       boneMap[spec.name] = bone;
       if (spec.parent) {
@@ -509,13 +537,18 @@ export class DollRig3D {
       }
     }
     this.bones = boneMap;
+    this.restBonePositions = restPosMap;
+    this.bindBoneQuaternions = bindQuatMap;
 
     // 2. Attach dedicated socket nodes (`rightHandNode`, `leftHandNode`, etc.) directly to hand/head/chest bones
+    const handSocketScale = customSetup?.handSocketScale ?? 1;
     const nodeMap = {} as Record<DollNodeName, THREE.Group>;
     for (const sock of DOLL_NODE_SOCKETS) {
       const node = new THREE.Group();
       node.name = sock.name;
-      node.position.set(sock.localPos[0], sock.localPos[1], sock.localPos[2]);
+      const isHandNode = sock.name === 'rightHandNode' || sock.name === 'leftHandNode';
+      const s = isHandNode ? handSocketScale : 1;
+      node.position.set(sock.localPos[0] * s, sock.localPos[1] * s, sock.localPos[2] * s);
       node.rotation.set(sock.localRot[0], sock.localRot[1], sock.localRot[2]);
       this.bones[sock.parentBone].add(node);
       nodeMap[sock.name] = node;
@@ -525,21 +558,31 @@ export class DollRig3D {
       gizmo.name = `${sock.name}_Gizmo`;
       gizmo.visible = false;
       const axes = new THREE.AxesHelper(0.11);
+      axes.renderOrder = 998;
+      const axesMats = Array.isArray(axes.material) ? axes.material : [axes.material];
+      for (const m of axesMats) {
+        m.depthTest = false;
+        m.transparent = true;
+        m.opacity = 0.92;
+      }
       const ring = new THREE.Mesh(
         new THREE.OctahedronGeometry(0.022, 0),
         new THREE.MeshBasicMaterial({
           color: sock.name === 'rightHandNode' ? 0x5fe3d2 : 0xe8b84a,
           wireframe: true,
+          depthTest: false,
+          transparent: true,
+          opacity: 0.92,
         })
       );
+      ring.renderOrder = 998;
       gizmo.add(axes, ring);
       node.add(gizmo);
       this.nodeGizmos.push(gizmo);
     }
     this.nodes = nodeMap;
 
-    // 3. Build distortion-free SkinnedMesh geometry & PBR material palette
-    const geo = buildRiggedDollGeometry();
+    // 3. Build material palette (used by procedural SoulDoll or kept intact for container state)
     const container = getBodyContainer(containerId);
     this.materials = [
       // 0: Porcelain doll skin
@@ -576,23 +619,50 @@ export class DollRig3D {
       }),
     ];
 
-    this.skinnedMesh = new THREE.SkinnedMesh(geo, this.materials);
-    this.skinnedMesh.name = 'SoulDollBodySkinnedMesh';
-    this.skinnedMesh.castShadow = true;
-    this.skinnedMesh.receiveShadow = true;
-    this.skinnedMesh.frustumCulled = false;
+    if (customSetup && customSetup.skinnedMeshes.length > 0) {
+      this.skinnedMesh = customSetup.skinnedMeshes[0];
+      this.extraSkinnedMeshes.push(...customSetup.skinnedMeshes);
 
-    // 4. Parent root bone to SkinnedMesh & bind skeleton strictly in rest pose
-    this.skinnedMesh.add(this.bones.root);
-    this.group.add(this.skinnedMesh);
-    this.group.updateMatrixWorld(true);
+      this.skinnedMesh.add(this.bones.root);
+      for (const sm of customSetup.skinnedMeshes) {
+        this.group.add(sm);
+      }
+      this.group.updateMatrixWorld(true);
 
-    this.skeleton = new THREE.Skeleton(boneList);
-    this.skinnedMesh.bind(this.skeleton, new THREE.Matrix4());
+      this.skeleton = new THREE.Skeleton(boneList);
+      for (const sm of customSetup.skinnedMeshes) {
+        sm.bind(this.skeleton, new THREE.Matrix4());
+      }
+      this.skeleton.calculateInverses();
+    } else {
+      const geo = buildRiggedDollGeometry();
+      this.skinnedMesh = new THREE.SkinnedMesh(geo, this.materials);
+      this.skinnedMesh.name = 'SoulDollBodySkinnedMesh';
+      this.skinnedMesh.castShadow = true;
+      this.skinnedMesh.receiveShadow = true;
+      this.skinnedMesh.frustumCulled = false;
 
-    // 5. Create SkeletonHelper (hidden until user enables skeleton debug view)
+      // 4. Parent root bone to SkinnedMesh & bind skeleton strictly in rest pose
+      this.skinnedMesh.add(this.bones.root);
+      this.group.add(this.skinnedMesh);
+      this.group.updateMatrixWorld(true);
+
+      this.skeleton = new THREE.Skeleton(boneList);
+      this.skinnedMesh.bind(this.skeleton, new THREE.Matrix4());
+    }
+
+    // 5. Create SkeletonHelper (hidden until user enables skeleton debug view; depthTest=false so visible over armor)
     this.skeletonHelper = new THREE.SkeletonHelper(this.skinnedMesh);
     this.skeletonHelper.visible = false;
+    this.skeletonHelper.renderOrder = 998;
+    const helperMats = Array.isArray(this.skeletonHelper.material)
+      ? this.skeletonHelper.material
+      : [this.skeletonHelper.material];
+    for (const m of helperMats) {
+      m.depthTest = false;
+      m.transparent = true;
+      m.opacity = 0.88;
+    }
     this.group.add(this.skeletonHelper);
 
     // Apply initial idle pose cleanly
@@ -650,15 +720,44 @@ export class DollRig3D {
     return this.currentPose;
   }
 
+  private resolveTargetBoneQuaternion(
+    pose: DollPoseId,
+    boneName: DollBoneName,
+    rawEuler?: readonly [number, number, number]
+  ): THREE.Quaternion {
+    if (pose === 'rest') {
+      return this.bindBoneQuaternions[boneName];
+    }
+    const target = rawEuler ?? [0, 0, 0];
+    let rx = target[0];
+    let ry = target[1];
+    let rz = target[2];
+
+    if (this.armOutwardBias > 0) {
+      if (boneName === 'upperArm_L') rz += this.armOutwardBias;
+      else if (boneName === 'upperArm_R') rz -= this.armOutwardBias;
+    }
+
+    const clamped = clampBoneEuler(boneName, rx, ry, rz);
+    this.targetAngles[boneName] = clamped;
+    _tmpEuler.set(clamped[0], clamped[1], clamped[2], 'XYZ');
+    _tmpTargetQuat.setFromEuler(_tmpEuler);
+    return _tmpTargetQuat;
+  }
+
   applyPoseImmediate(pose: DollPoseId, time = 0): void {
     this.currentPose = pose;
     this.elapsed = time;
     const sample = samplePoseAngles(pose, time);
-    this.bones.hips.position.y = DOLL_BONE_SPECS[DOLL_BONE_INDEX.hips].localPos[1] + sample.hipsOffsetY;
+    this.bones.hips.position.y =
+      this.restBonePositions.hips.y + sample.hipsOffsetY * this.hipsOffsetScale;
     for (const spec of DOLL_BONE_SPECS) {
-      const target = sample.rotations[spec.name] ?? [0, 0, 0];
-      const clamped = clampBoneEuler(spec.name, target[0], target[1], target[2]);
-      this.bones[spec.name].rotation.set(clamped[0], clamped[1], clamped[2]);
+      const targetQuat = this.resolveTargetBoneQuaternion(
+        pose,
+        spec.name,
+        sample.rotations[spec.name]
+      );
+      this.bones[spec.name].quaternion.copy(targetQuat);
     }
     this.group.updateMatrixWorld(true);
   }
@@ -667,8 +766,8 @@ export class DollRig3D {
     if (dt <= 0) return;
     this.elapsed += dt;
     const sample = samplePoseAngles(this.currentPose, this.elapsed);
-    const restHipsY = DOLL_BONE_SPECS[DOLL_BONE_INDEX.hips].localPos[1];
-    this.targetHipsY = restHipsY + sample.hipsOffsetY;
+    this.targetHipsY =
+      this.restBonePositions.hips.y + sample.hipsOffsetY * this.hipsOffsetScale;
     this.bones.hips.position.y = THREE.MathUtils.damp(
       this.bones.hips.position.y,
       this.targetHipsY,
@@ -676,15 +775,16 @@ export class DollRig3D {
       dt
     );
 
+    const lambda = this.currentPose === 'rest' ? 18 : 11;
+    const alpha = 1 - Math.exp(-lambda * dt);
+
     for (const spec of DOLL_BONE_SPECS) {
-      const raw = sample.rotations[spec.name] ?? [0, 0, 0];
-      const clamped = clampBoneEuler(spec.name, raw[0], raw[1], raw[2]);
-      this.targetAngles[spec.name] = clamped;
-      const bone = this.bones[spec.name];
-      const lambda = this.currentPose === 'rest' ? 18 : 11;
-      bone.rotation.x = THREE.MathUtils.damp(bone.rotation.x, clamped[0], lambda, dt);
-      bone.rotation.y = THREE.MathUtils.damp(bone.rotation.y, clamped[1], lambda, dt);
-      bone.rotation.z = THREE.MathUtils.damp(bone.rotation.z, clamped[2], lambda, dt);
+      const targetQuat = this.resolveTargetBoneQuaternion(
+        this.currentPose,
+        spec.name,
+        sample.rotations[spec.name]
+      );
+      this.bones[spec.name].quaternion.slerp(targetQuat, alpha);
     }
 
     this.group.updateMatrixWorld(true);
@@ -698,7 +798,18 @@ export class DollRig3D {
   dispose(): void {
     this.setRightHandWeapon('none');
     this.setLeftHandShield('none');
-    this.skinnedMesh.geometry.dispose();
+    if (this.extraSkinnedMeshes.length > 0) {
+      for (const sm of this.extraSkinnedMeshes) {
+        sm.geometry?.dispose();
+        if (Array.isArray(sm.material)) {
+          sm.material.forEach((m) => m.dispose());
+        } else {
+          sm.material?.dispose();
+        }
+      }
+    } else {
+      this.skinnedMesh.geometry.dispose();
+    }
     this.materials.forEach((m) => m.dispose());
     this.skeletonHelper.dispose();
     for (const gizmo of this.nodeGizmos) {

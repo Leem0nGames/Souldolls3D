@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ALL_SPECIES_IDS_WITH_ANIMATION,
   isIdleRole,
@@ -15,22 +15,41 @@ import {
   type StudioCreationMode,
 } from '../../../domain/SpriteStudioLogic.ts';
 import { getSoulDollSheetUrl, SOULDOLL_MAX_SHEET_ID } from '../../../gfx/SoulDollSheets.ts';
+import {
+  getAllAssigned3DSpeciesIds,
+  initDoll3DStore,
+  onDoll3DRegistryChange,
+} from '../../../save/Doll3DStore.ts';
 import { PxTypeBadge } from '../PxBadge.tsx';
 import { PxButton } from '../PxButton.tsx';
 import { PxPanel } from '../PxPanel.tsx';
 
 export interface GrimoireCatalogTabProps {
   onSelectForCreate: (speciesId: number, mode?: StudioCreationMode) => void;
+  onSelectForRig3D: (speciesId: number) => void;
   onInspectAnimation: (entry: SpeciesAnimationEntry) => void;
 }
 
 export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
   onSelectForCreate,
+  onSelectForRig3D,
   onInspectAnimation,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<GrimoireFilter>('all');
   const [viewMode, setViewMode] = useState<CatalogViewMode>('front');
+  const [assigned3DIds, setAssigned3DIds] = useState<number[]>(() =>
+    getAllAssigned3DSpeciesIds()
+  );
+
+  useEffect(() => {
+    void initDoll3DStore();
+    return onDoll3DRegistryChange(() => {
+      setAssigned3DIds(getAllAssigned3DSpeciesIds());
+    });
+  }, []);
+
+  const assigned3DSet = useMemo(() => new Set(assigned3DIds), [assigned3DIds]);
 
   const entries = useMemo(
     () =>
@@ -40,8 +59,9 @@ export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
         filter,
         speciesMap: SPECIES,
         registry: SPECIES_ANIMATION_REGISTRY,
+        assigned3DIds: assigned3DSet,
       }),
-    [searchQuery, filter]
+    [searchQuery, filter, assigned3DSet]
   );
 
   return (
@@ -84,13 +104,13 @@ export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-4 gap-1">
+        <div className="grid grid-cols-3 sm:grid-cols-5 gap-1">
           <PxButton
             size="sm"
             variant={filter === 'all' ? 'primary' : 'ghost'}
             showSelector={false}
             onClick={() => setFilter('all')}
-            className="px-1 min-h-[44px] whitespace-nowrap"
+            className="px-1.5 min-h-[38px] sm:min-h-[42px] whitespace-nowrap"
           >
             Todas ({SOULDOLL_MAX_SHEET_ID})
           </PxButton>
@@ -99,7 +119,7 @@ export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
             variant={filter === 'animated' ? 'primary' : 'ghost'}
             showSelector={false}
             onClick={() => setFilter('animated')}
-            className="px-1 min-h-[44px] whitespace-nowrap"
+            className="px-1.5 min-h-[38px] sm:min-h-[42px] whitespace-nowrap"
           >
             Animadas ({ALL_SPECIES_IDS_WITH_ANIMATION.length})
           </PxButton>
@@ -108,16 +128,25 @@ export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
             variant={filter === 'wild' ? 'primary' : 'ghost'}
             showSelector={false}
             onClick={() => setFilter('wild')}
-            className="px-1 min-h-[44px] whitespace-nowrap"
+            className="px-1.5 min-h-[38px] sm:min-h-[42px] whitespace-nowrap"
           >
             Almas ({ALL_SPECIES_IDS_WITH_WILD_SOUL.length})
+          </PxButton>
+          <PxButton
+            size="sm"
+            variant={filter === 'model3d' ? 'primary' : 'ghost'}
+            showSelector={false}
+            onClick={() => setFilter('model3d')}
+            className="px-1.5 min-h-[38px] sm:min-h-[42px] whitespace-nowrap"
+          >
+            3D ({assigned3DIds.length})
           </PxButton>
           <PxButton
             size="sm"
             variant={filter === 'pending' ? 'primary' : 'ghost'}
             showSelector={false}
             onClick={() => setFilter('pending')}
-            className="px-1 min-h-[44px] whitespace-nowrap"
+            className="px-1.5 min-h-[38px] sm:min-h-[42px] whitespace-nowrap"
           >
             Faltan
           </PxButton>
@@ -136,6 +165,7 @@ export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
               hasAnim,
               hasWildSoul,
               hasFollowerPet,
+              has3DModel,
               wildSoulUrl,
               followerPetUrl,
             }) => {
@@ -148,10 +178,12 @@ export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
                       ? 'Alma + Pet'
                       : 'Alma lista'
                     : 'Sin alma'
-                  : hasAnim
-                    ? `Lista (${anims.length})`
-                    : 'Sin anim.';
-              const statusOk = viewMode === 'wild' ? hasWildSoul : hasAnim;
+                  : has3DModel
+                    ? '3D activo'
+                    : hasAnim
+                      ? `Lista (${anims.length})`
+                      : 'Sin anim.';
+              const statusOk = viewMode === 'wild' ? hasWildSoul : hasAnim || has3DModel;
 
               return (
                 <PxPanel
@@ -242,6 +274,11 @@ export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
                       {hasWildSoul && viewMode !== 'wild' && (
                         <span className="text-[10px] text-ki-cyan font-mono">· Alma</span>
                       )}
+                      {has3DModel && (
+                        <span className="text-[10px] text-resonant-gold font-extrabold font-mono">
+                          · 3D
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -270,28 +307,48 @@ export const GrimoireCatalogTab: React.FC<GrimoireCatalogTabProps> = ({
                         >
                           {isIdleRole(primaryAnim.role) ? 'Probar Idle' : 'Probar Ataque'}
                         </PxButton>
-                        <PxButton
-                          size="sm"
-                          variant="ghost"
-                          fullWidth
-                          showSelector={false}
-                          onClick={() => onSelectForCreate(id, 'physical_attack')}
-                          className="px-2 min-h-[44px] text-xs"
-                        >
-                          + Añadir otra
-                        </PxButton>
+                        <div className="grid grid-cols-2 gap-1">
+                          <PxButton
+                            size="sm"
+                            variant="ghost"
+                            showSelector={false}
+                            onClick={() => onSelectForCreate(id, 'physical_attack')}
+                            className="px-1.5 min-h-[44px] text-[11px]"
+                          >
+                            + Anim.
+                          </PxButton>
+                          <PxButton
+                            size="sm"
+                            variant={has3DModel ? 'secondary' : 'ghost'}
+                            showSelector={false}
+                            onClick={() => onSelectForRig3D(id)}
+                            className="px-1.5 min-h-[44px] text-[11px]"
+                          >
+                            {has3DModel ? 'Editar 3D' : '+ 3D'}
+                          </PxButton>
+                        </div>
                       </>
                     ) : (
-                      <PxButton
-                        size="md"
-                        variant="arcane"
-                        fullWidth
-                        showSelector={false}
-                        onClick={() => onSelectForCreate(id, 'physical_attack')}
-                        className="px-2 text-xs"
-                      >
-                        + Crear Animación
-                      </PxButton>
+                      <div className="grid grid-cols-2 gap-1">
+                        <PxButton
+                          size="md"
+                          variant="arcane"
+                          showSelector={false}
+                          onClick={() => onSelectForCreate(id, 'physical_attack')}
+                          className="px-1.5 text-[11px]"
+                        >
+                          + Anim.
+                        </PxButton>
+                        <PxButton
+                          size="md"
+                          variant={has3DModel ? 'primary' : 'secondary'}
+                          showSelector={false}
+                          onClick={() => onSelectForRig3D(id)}
+                          className="px-1.5 text-[11px]"
+                        >
+                          {has3DModel ? 'Editar 3D' : '+ 3D'}
+                        </PxButton>
+                      </div>
                     )}
                   </div>
                 </PxPanel>

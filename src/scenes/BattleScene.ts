@@ -2,6 +2,10 @@ import * as THREE from 'three';
 import type { Game } from '../core/Game.ts';
 import type { Scene } from '../core/SceneStack.ts';
 import { getBodyContainer } from '../data/containers.ts';
+import {
+  computeBattleDoll3DFacingYaw,
+  computeBattleDoll3DScale,
+} from '../data/models3d.ts';
 import { getMove } from '../data/moves.ts';
 import { getSpecies } from '../data/species.ts';
 import { BattleEngine } from '../domain/BattleEngine.ts';
@@ -51,6 +55,11 @@ import {
 import { createBottomPivotPlaneGeometry } from '../engine/BillboardBatch.ts';
 import { computeVfxScaleMetrics } from '../engine/AbilityVfxSystem.ts';
 import { DisposableRegistry } from '../engine/Disposables.ts';
+import {
+  loadSpeciesDollRig3D,
+  type LoadedBattleDoll3D,
+} from '../engine/Doll3DLoader.ts';
+import type { DollRig3D } from '../engine/DollRig3D.ts';
 import { FxSystem } from '../engine/FxSystem.ts';
 import {
   createMeleeStabMaterial,
@@ -64,6 +73,10 @@ import {
 } from '../engine/moveVfxProfiles.ts';
 import { SoulDollIdleRig } from '../engine/SoulDollIdleRig.ts';
 import { TweenRunner } from '../engine/Tween.ts';
+import {
+  initDoll3DStore,
+  onDoll3DRegistryChange,
+} from '../save/Doll3DStore.ts';
 import {
   DEFAULT_IDLE_FPS,
   getIdleAnimationSpecForSpecies,
@@ -148,6 +161,48 @@ export class BattleScene implements Scene {
   private playerRig: SoulDollIdleRig;
   private enemyRig: SoulDollIdleRig;
   private unsubCreatureLoad: (() => void) | null = null;
+  private unsub3DRegistry: (() => void) | null = null;
+
+  private playerDoll3D: {
+    speciesId: number;
+    rig: DollRig3D;
+    loaded: LoadedBattleDoll3D;
+    homePos: THREE.Vector3;
+    homeYaw: number;
+    scaleMultiplier: number;
+    currentScale: number;
+  } | null = null;
+  private enemyDoll3D: {
+    speciesId: number;
+    rig: DollRig3D;
+    loaded: LoadedBattleDoll3D;
+    homePos: THREE.Vector3;
+    homeYaw: number;
+    scaleMultiplier: number;
+    currentScale: number;
+  } | null = null;
+  private bossAllyDolls3D: Array<{
+    speciesId: number;
+    rig: DollRig3D;
+    loaded: LoadedBattleDoll3D;
+    homePos: THREE.Vector3;
+    homeYaw: number;
+    scaleMultiplier: number;
+    currentScale: number;
+  } | null> = [];
+  private bossAllyVisible: boolean[] = [];
+  private sideVisualVisible: Record<'player' | 'enemy', boolean> = {
+    player: false,
+    enemy: false,
+  };
+  private doll3DTokens = {
+    player: 0,
+    enemy: 0,
+    bossAlly: [] as number[],
+  };
+  private playerVictoryShowcase = false;
+  private playerRevealed = true;
+  private enemyRevealed = true;
 
   private playerScale = 2.0;
   private enemyScale = 1.6;
@@ -204,9 +259,16 @@ export class BattleScene implements Scene {
       { activePlayerCount: this.isBoss ? 3 : 1 }
     );
 
-    this.stage = new BattleStage(this.scene, game.assets, this.biome, this.isBoss);
+    this.stage = new BattleStage(
+      this.scene,
+      game.assets,
+      this.biome,
+      this.isBoss,
+      game.renderer.webgl
+    );
     this.stage.setShadowsEnabled(game.renderer.areShadowsEnabled());
     this.stage.setAmbientParticlesEnabled(game.renderer.areAmbientParticlesEnabled());
+
     this.battleCamera = new BattleCamera(game.cameraRig.camera);
     this.fx = new FxSystem(this.scene);
     this.fx.setFlashCallback((css, ms) => this.game.battleTransition.flashScreen(css, ms));
@@ -324,8 +386,12 @@ export class BattleScene implements Scene {
         mesh.visible = false;
         mesh.renderOrder = 2 + index * 0.01;
         this.bossAllyMeshes.push(mesh);
+        this.bossAllyDolls3D.push(null);
+        this.bossAllyVisible.push(false);
+        this.doll3DTokens.bossAlly.push(0);
         this.scene.add(mesh);
         this.disposables.track(material);
+        void this.syncBossAllyDoll3D(index, creature);
       });
     }
 
@@ -404,6 +470,24 @@ export class BattleScene implements Scene {
     this.scene.add(this.playerMesh, this.enemyMesh, this.meleeStabMesh, this.capsuleMesh);
     this.applyIdleSheet('player');
     this.applyIdleSheet('enemy');
+
+    this.syncSideRig3D('player', activePlayer.speciesId);
+    this.syncSideRig3D('enemy', activeEnemy.speciesId);
+    if (this.isBoss) {
+      this.engine.getActiveParty('player').forEach((ally, index) => {
+        this.syncBossAllyRig3D(index, ally.speciesId);
+      });
+    }
+    this.unsub3DRegistry = onDoll3DRegistryChange(() => {
+      if (this.exited) return;
+      this.syncSideRig3D('player', this.engine.getActive('player').speciesId, true);
+      this.syncSideRig3D('enemy', this.engine.getActive('enemy').speciesId, true);
+      if (this.isBoss) {
+        this.engine.getActiveParty('player').forEach((ally, index) => {
+          this.syncBossAllyRig3D(index, ally.speciesId, true);
+        });
+      }
+    });
   }
 
   onEnter(): void {
@@ -461,9 +545,11 @@ export class BattleScene implements Scene {
     });
 
     this.enemyAnimating = true;
-    this.enemyMesh.visible = true;
+    this.enemyRevealed = true;
+    this.syncSideVisibility('enemy');
     this.stage.setShadowScale('enemy', 1, true);
     this.enemyMatHandle.setFlash(0.42);
+    this.setRig3DFlash(this.enemyRig3D, 0.42);
     this.syncRigAnchors();
     this.enemyRig.resetSprings();
     this.game.synth.playCry(enemy.speciesId);
@@ -472,14 +558,23 @@ export class BattleScene implements Scene {
       0.42,
       (t) => {
         const ease = 1 - Math.pow(1 - t, 3);
+        const popFactor = 0.4 + 0.6 * ease;
         this.enemyMesh.scale.set(
-          this.enemyScale * (0.4 + 0.6 * ease),
-          this.enemyScale * (0.4 + 0.6 * ease),
+          this.enemyScale * popFactor,
+          this.enemyScale * popFactor,
           1
         );
         this.enemyMesh.position.y =
           this.getGroundedY('enemy') + Math.sin(t * Math.PI) * 0.45;
         this.enemyMatHandle.setFlash(Math.max(0, 0.42 * (1 - t * 1.8)));
+
+        if (this.enemyRig3D) {
+          const rigScale = this.getRig3DWorldScale(this.enemyScale, this.enemyRig3DMeta);
+          this.enemyRig3D.group.scale.setScalar(rigScale * popFactor);
+          this.enemyRig3D.group.position.y =
+            ENEMY_STATION_POS.y + Math.sin(t * Math.PI) * 0.45;
+          this.setRig3DFlash(this.enemyRig3D, Math.max(0, 0.42 * (1 - t * 1.8)));
+        }
       },
       () => {
         if (this.exited) return;
@@ -492,6 +587,14 @@ export class BattleScene implements Scene {
         this.enemyMesh.scale.setScalar(this.enemyScale);
         this.enemyMatHandle.setFlash(0);
         this.enemyRig.injectImpulse(0, -0.58, 0.2);
+
+        if (this.enemyRig3D) {
+          this.enemyRig3D.group.position.copy(ENEMY_STATION_POS);
+          this.enemyRig3D.group.scale.setScalar(
+            this.getRig3DWorldScale(this.enemyScale, this.enemyRig3DMeta)
+          );
+          this.setRig3DFlash(this.enemyRig3D, 0);
+        }
       }
     );
 
@@ -544,8 +647,12 @@ export class BattleScene implements Scene {
     if (this.isBoss && this.bossAllyMeshes.length > 0) {
       // Render the actual three deployed allies. The legacy player sprite is
       // hidden in boss battles so it cannot duplicate the first ally.
-      this.playerMesh.visible = false;
-      this.bossAllyMeshes.forEach((mesh) => { mesh.visible = true; });
+      this.playerRevealed = false;
+      this.syncSideVisibility('player');
+      this.bossAllyMeshes.forEach((mesh, index) => {
+        this.syncBossAllyVisibility(index, true);
+        if (!this.bossAllyRigs3D[index]) mesh.visible = true;
+      });
     }
     this.game.battleHud.show();
     this.refreshHud();
@@ -574,6 +681,304 @@ export class BattleScene implements Scene {
     const scale = side === 'player' ? this.playerScale : this.enemyScale;
     // Compensates 1px PAD_BOTTOM + alpha edge threshold so drawn soles rest firmly on the platform shadow
     return stationY - scale * 0.012;
+  }
+
+  private setRig3DFlash(rig: DollRig3D | null, amount: number): void {
+    if (!rig) return;
+    const clamped = Math.max(0, Math.min(1, amount));
+    rig.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) {
+        if (!mat || !('emissive' in mat)) continue;
+        const std = mat as THREE.MeshStandardMaterial;
+        if (std.userData.__origEmissiveHex === undefined) {
+          std.userData.__origEmissiveHex = std.emissive.getHex();
+          std.userData.__origEmissiveIntensity = std.emissiveIntensity ?? 1;
+        }
+        if (clamped > 0.01) {
+          std.emissive.setHex(0xffffff);
+          std.emissiveIntensity = clamped * 0.95;
+        } else {
+          std.emissive.setHex(std.userData.__origEmissiveHex as number);
+          std.emissiveIntensity = std.userData.__origEmissiveIntensity as number;
+        }
+      }
+    });
+  }
+
+  private syncSideRig3D(side: 'player' | 'enemy', _speciesId: number, forceReload = false): void {
+    const creature = this.engine.getActive(side);
+    void this.syncSideDoll3D(side, creature, forceReload);
+  }
+
+  private syncBossAllyRig3D(slotIndex: number, _speciesId: number, forceReload = false): void {
+    const party = this.engine.getActiveParty('player');
+    const creature = party[slotIndex];
+    if (creature) {
+      void this.syncBossAllyDoll3D(slotIndex, creature, forceReload);
+    }
+  }
+
+  private get playerRig3D() {
+    return this.playerDoll3D?.rig ?? null;
+  }
+
+  private get enemyRig3D() {
+    return this.enemyDoll3D?.rig ?? null;
+  }
+
+  private get playerRig3DMeta() {
+    return this.playerDoll3D?.loaded.meta ?? null;
+  }
+
+  private get enemyRig3DMeta() {
+    return this.enemyDoll3D?.loaded.meta ?? null;
+  }
+
+  private get bossAllyRigs3D() {
+    return this.bossAllyDolls3D.map((slot) => slot?.rig ?? null);
+  }
+
+  private get bossAllyRig3DMeta() {
+    return this.bossAllyDolls3D.map((slot) => slot?.loaded.meta ?? null);
+  }
+
+  private getRig3DWorldScale(baseSpriteScale: number, meta: { scale: number } | null): number {
+    return computeBattleDoll3DScale(baseSpriteScale, meta?.scale ?? 1.0);
+  }
+
+  private orientRig3DToward(rig3D: DollRig3D, tx: number, tz: number): void {
+    const pos = rig3D.group.position;
+    rig3D.group.rotation.y = computeBattleDoll3DFacingYaw(
+      { x: pos.x, z: pos.z },
+      { x: tx, z: tz }
+    );
+  }
+
+  private syncSideVisibility(side: 'player' | 'enemy'): void {
+    const isPlayer = side === 'player';
+    const revealed = isPlayer ? this.playerRevealed : this.enemyRevealed;
+    this.setSideVisualVisible(side, revealed);
+  }
+
+  private syncBossAllyVisibility(slotIndex: number, visible: boolean): void {
+    this.bossAllyVisible[slotIndex] = visible;
+    this.setBossAllyVisualVisible(slotIndex, visible);
+  }
+
+  private getDoll3DSideSlot(side: 'player' | 'enemy') {
+    return side === 'player' ? this.playerDoll3D : this.enemyDoll3D;
+  }
+
+  private setSideVisualVisible(side: 'player' | 'enemy', visible: boolean): void {
+    this.sideVisualVisible[side] = visible;
+    const mesh = side === 'player' ? this.playerMesh : this.enemyMesh;
+    const slot = this.getDoll3DSideSlot(side);
+    const suppressForBoss =
+      side === 'player' && this.isBoss && this.introDone && this.bossAllyMeshes.length > 0;
+    if (!visible || suppressForBoss) {
+      mesh.visible = false;
+      if (slot) slot.rig.group.visible = false;
+      return;
+    }
+    if (slot) {
+      mesh.visible = false;
+      slot.rig.group.visible = true;
+    } else {
+      mesh.visible = true;
+    }
+  }
+
+  private setBossAllyVisualVisible(slotIndex: number, visible: boolean): void {
+    this.bossAllyVisible[slotIndex] = visible;
+    const mesh = this.bossAllyMeshes[slotIndex];
+    const slot = this.bossAllyDolls3D[slotIndex];
+    if (!visible) {
+      if (mesh) mesh.visible = false;
+      if (slot) slot.rig.group.visible = false;
+      return;
+    }
+    if (slot) {
+      if (mesh) mesh.visible = false;
+      slot.rig.group.visible = true;
+    } else if (mesh) {
+      mesh.visible = true;
+    }
+  }
+
+  private computeDoll3DScaleForSide(
+    side: 'player' | 'enemy',
+    customScale: number,
+    formationFactor = 1
+  ): number {
+    const baseSpriteScale =
+      (side === 'player' ? this.playerScale : this.enemyScale) * formationFactor;
+    return computeBattleDoll3DScale(baseSpriteScale, customScale);
+  }
+
+  private disposeSideDoll3D(side: 'player' | 'enemy'): void {
+    const existing = this.getDoll3DSideSlot(side);
+    if (!existing) return;
+    this.scene.remove(existing.rig.group);
+    existing.loaded.dispose();
+    if (side === 'player') this.playerDoll3D = null;
+    else this.enemyDoll3D = null;
+  }
+
+  private async syncSideDoll3D(
+    side: 'player' | 'enemy',
+    creature: CreatureInstance,
+    forceReload = false
+  ): Promise<void> {
+    const existing = this.getDoll3DSideSlot(side);
+    if (!forceReload && existing && existing.speciesId === creature.speciesId) {
+      this.setSideVisualVisible(side, this.sideVisualVisible[side]);
+      return;
+    }
+
+    const token = ++this.doll3DTokens[side];
+    if (existing && existing.speciesId !== creature.speciesId) {
+      this.disposeSideDoll3D(side);
+      this.setSideVisualVisible(side, this.sideVisualVisible[side]);
+    }
+
+    await initDoll3DStore();
+    if (this.exited || token !== this.doll3DTokens[side]) return;
+
+    let loaded: LoadedBattleDoll3D | null = null;
+    try {
+      loaded = await loadSpeciesDollRig3D(creature.speciesId, creature.containerId);
+    } catch {
+      loaded = null;
+    }
+    if (this.exited || token !== this.doll3DTokens[side]) {
+      loaded?.dispose();
+      return;
+    }
+
+    this.disposeSideDoll3D(side);
+    if (!loaded) {
+      this.setSideVisualVisible(side, this.sideVisualVisible[side]);
+      return;
+    }
+
+    const isPlayer = side === 'player';
+    const homePos = (isPlayer ? PLAYER_STATION_POS : ENEMY_STATION_POS).clone();
+    const otherPos = isPlayer ? ENEMY_STATION_POS : PLAYER_STATION_POS;
+    const homeYaw = computeBattleDoll3DFacingYaw(homePos, otherPos);
+    const currentScale = this.computeDoll3DScaleForSide(side, loaded.meta.scale);
+
+    loaded.rig.group.name = isPlayer ? 'BattleSoulDoll3D_player' : 'BattleSoulDoll3D_enemy';
+    loaded.rig.group.position.copy(homePos);
+    loaded.rig.group.rotation.set(0, homeYaw, 0);
+    loaded.rig.group.scale.setScalar(currentScale);
+    loaded.rig.applyPoseImmediate('idle', isPlayer ? 0.14 : 0.58);
+    loaded.rig.group.visible = false;
+    this.scene.add(loaded.rig.group);
+
+    const slot = {
+      speciesId: creature.speciesId,
+      rig: loaded.rig,
+      loaded,
+      homePos,
+      homeYaw,
+      scaleMultiplier: loaded.meta.scale,
+      currentScale,
+    };
+    if (isPlayer) this.playerDoll3D = slot;
+    else this.enemyDoll3D = slot;
+
+    this.setSideVisualVisible(side, this.sideVisualVisible[side]);
+  }
+
+  private async syncBossAllyDoll3D(
+    slotIndex: number,
+    creature: CreatureInstance,
+    forceReload = false
+  ): Promise<void> {
+    if (slotIndex < 0 || slotIndex >= this.bossAllyMeshes.length) return;
+    const existing = this.bossAllyDolls3D[slotIndex];
+    if (!forceReload && existing && existing.speciesId === creature.speciesId) {
+      this.setBossAllyVisualVisible(
+        slotIndex,
+        Boolean(this.bossAllyVisible[slotIndex] || this.introDone)
+      );
+      return;
+    }
+
+    const token = (this.doll3DTokens.bossAlly[slotIndex] ?? 0) + 1;
+    this.doll3DTokens.bossAlly[slotIndex] = token;
+    if (existing && existing.speciesId !== creature.speciesId) {
+      this.scene.remove(existing.rig.group);
+      existing.loaded.dispose();
+      this.bossAllyDolls3D[slotIndex] = null;
+      this.setBossAllyVisualVisible(
+        slotIndex,
+        Boolean(this.bossAllyVisible[slotIndex] || this.introDone)
+      );
+    }
+
+    await initDoll3DStore();
+    if (this.exited || token !== this.doll3DTokens.bossAlly[slotIndex]) return;
+
+    let loaded: LoadedBattleDoll3D | null = null;
+    try {
+      loaded = await loadSpeciesDollRig3D(creature.speciesId, creature.containerId);
+    } catch {
+      loaded = null;
+    }
+    if (this.exited || token !== this.doll3DTokens.bossAlly[slotIndex]) {
+      loaded?.dispose();
+      return;
+    }
+
+    const prev = this.bossAllyDolls3D[slotIndex];
+    if (prev) {
+      this.scene.remove(prev.rig.group);
+      prev.loaded.dispose();
+      this.bossAllyDolls3D[slotIndex] = null;
+    }
+
+    const allyMesh = this.bossAllyMeshes[slotIndex];
+    if (!loaded) {
+      this.setBossAllyVisualVisible(
+        slotIndex,
+        Boolean(this.bossAllyVisible[slotIndex] || this.introDone)
+      );
+      return;
+    }
+
+    const homePos = new THREE.Vector3(
+      allyMesh.position.x,
+      PLAYER_STATION_POS.y,
+      allyMesh.position.z
+    );
+    const homeYaw = computeBattleDoll3DFacingYaw(homePos, ENEMY_STATION_POS);
+    const currentScale = this.computeDoll3DScaleForSide('player', loaded.meta.scale, 0.76);
+
+    loaded.rig.group.name = `BattleSoulDoll3D_ally_${slotIndex}`;
+    loaded.rig.group.position.copy(homePos);
+    loaded.rig.group.rotation.set(0, homeYaw, 0);
+    loaded.rig.group.scale.setScalar(currentScale);
+    loaded.rig.applyPoseImmediate('idle', slotIndex * 0.37);
+    loaded.rig.group.visible = false;
+    this.scene.add(loaded.rig.group);
+
+    this.bossAllyDolls3D[slotIndex] = {
+      speciesId: creature.speciesId,
+      rig: loaded.rig,
+      loaded,
+      homePos,
+      homeYaw,
+      scaleMultiplier: loaded.meta.scale,
+      currentScale,
+    };
+    this.setBossAllyVisualVisible(
+      slotIndex,
+      Boolean(this.bossAllyVisible[slotIndex] || this.introDone)
+    );
   }
 
   private syncRigAnchors(): void {
@@ -665,30 +1070,52 @@ export class BattleScene implements Scene {
       onDone();
       return;
     }
+    this.syncBossAllyRig3D(slotIndex, creature.speciesId);
+    const rig3D = this.bossAllyRigs3D[slotIndex] ?? null;
+    const rigMeta = this.bossAllyRig3DMeta[slotIndex] ?? null;
     const material = mesh.material as THREE.MeshBasicMaterial;
     material.map = this.game.assets.getCreatureTexture(creature.speciesId, 'back');
     material.opacity = 1;
     material.transparent = true;
     material.needsUpdate = true;
     const baseScale = this.playerScale * 0.76;
+    const rigBaseScale = this.getRig3DWorldScale(baseScale, rigMeta);
     const homeY = this.getGroundedY('player');
     mesh.position.y = homeY;
     mesh.scale.setScalar(baseScale * 0.35);
-    mesh.visible = true;
+    if (rig3D) {
+      rig3D.group.position.set(mesh.position.x, PLAYER_STATION_POS.y, mesh.position.z);
+      rig3D.group.scale.setScalar(rigBaseScale * 0.35);
+    }
+    this.syncBossAllyVisibility(slotIndex, true);
     this.game.synth.playCry(creature.speciesId);
     this.tweens.start(
       0.38,
       (t) => {
         const ease = 1 - Math.pow(1 - t, 3);
-        mesh.scale.setScalar(baseScale * (0.35 + 0.65 * ease));
+        const factor = 0.35 + 0.65 * ease;
+        mesh.scale.setScalar(baseScale * factor);
         mesh.position.y = homeY + Math.sin(t * Math.PI) * 0.24;
         material.opacity = Math.min(1, t * 1.6);
+        const liveRig = this.bossAllyRigs3D[slotIndex];
+        if (liveRig) {
+          const liveScale = this.getRig3DWorldScale(baseScale, this.bossAllyRig3DMeta[slotIndex] ?? null);
+          liveRig.group.scale.setScalar(liveScale * factor);
+          liveRig.group.position.y = PLAYER_STATION_POS.y + Math.sin(t * Math.PI) * 0.24;
+        }
       },
       () => {
         if (this.exited) return;
         mesh.position.y = homeY;
         mesh.scale.setScalar(baseScale);
         material.opacity = 1;
+        const liveRig = this.bossAllyRigs3D[slotIndex];
+        if (liveRig) {
+          liveRig.group.position.set(mesh.position.x, PLAYER_STATION_POS.y, mesh.position.z);
+          liveRig.group.scale.setScalar(
+            this.getRig3DWorldScale(baseScale, this.bossAllyRig3DMeta[slotIndex] ?? null)
+          );
+        }
         onDone();
       }
     );
@@ -703,6 +1130,7 @@ export class BattleScene implements Scene {
     const rig = isPlayer ? this.playerRig : this.enemyRig;
     const creature = this.engine.getActive(side);
 
+    this.syncSideRig3D(side, creature.speciesId);
     matHandle.setDissolve(0);
     matHandle.setOpacity(1);
     matHandle.setFlash(0);
@@ -748,21 +1176,38 @@ export class BattleScene implements Scene {
           spreadScale: fxScale,
         });
 
-        if (isPlayer) this.playerAnimating = true;
-        else this.enemyAnimating = true;
+        if (isPlayer) {
+          this.playerAnimating = true;
+          this.playerRevealed = true;
+        } else {
+          this.enemyAnimating = true;
+          this.enemyRevealed = true;
+        }
 
         mesh.position.set(station.x, this.getGroundedY(side), station.z);
-        mesh.visible = true;
+        this.syncSideVisibility(side);
         this.stage.setShadowScale(side, 1, true);
         matHandle.setFlash(0.55);
+        this.setRig3DFlash(isPlayer ? this.playerRig3D : this.enemyRig3D, 0.55);
         this.game.synth.playCry(creature.speciesId);
 
         this.tweens.start(
           0.3,
           (t) => {
             const ease = 1 - Math.pow(1 - t, 3);
-            mesh.scale.setScalar(baseScale * (0.18 + 0.82 * ease));
+            const popFactor = 0.18 + 0.82 * ease;
+            mesh.scale.setScalar(baseScale * popFactor);
             matHandle.setFlash(Math.max(0, 0.55 * (1 - t * 1.8)));
+
+            const liveRig3D = isPlayer ? this.playerRig3D : this.enemyRig3D;
+            const liveMeta = isPlayer ? this.playerRig3DMeta : this.enemyRig3DMeta;
+            if (liveRig3D) {
+              liveRig3D.group.position.copy(station);
+              liveRig3D.group.scale.setScalar(
+                this.getRig3DWorldScale(baseScale, liveMeta) * popFactor
+              );
+              this.setRig3DFlash(liveRig3D, Math.max(0, 0.55 * (1 - t * 1.8)));
+            }
           },
           () => {
             if (this.exited) return;
@@ -771,6 +1216,16 @@ export class BattleScene implements Scene {
             mesh.scale.setScalar(baseScale);
             matHandle.setFlash(0);
             rig.injectImpulse(0, -0.62, 0.22);
+
+            const liveRig3D = isPlayer ? this.playerRig3D : this.enemyRig3D;
+            const liveMeta = isPlayer ? this.playerRig3DMeta : this.enemyRig3DMeta;
+            if (liveRig3D) {
+              liveRig3D.group.position.copy(station);
+              liveRig3D.group.scale.setScalar(
+                this.getRig3DWorldScale(baseScale, liveMeta)
+              );
+              this.setRig3DFlash(liveRig3D, 0);
+            }
             onDone();
           }
         );
@@ -1160,6 +1615,20 @@ export class BattleScene implements Scene {
           : 'normal';
     this.spawnFloatingDamage(ev.target, `-${ev.amount}`, tone);
 
+    const targetRig3D = deployedIndex >= 0
+      ? this.bossAllyRigs3D[deployedIndex] ?? null
+      : isPlayer ? this.playerRig3D : this.enemyRig3D;
+    const targetRig3DMeta = deployedIndex >= 0
+      ? this.bossAllyRig3DMeta[deployedIndex] ?? null
+      : isPlayer ? this.playerRig3DMeta : this.enemyRig3DMeta;
+    const targetRig3DHome = targetRig3D
+      ? {
+          x: targetRig3D.group.position.x,
+          y: targetRig3D.group.position.y,
+          z: targetRig3D.group.position.z,
+        }
+      : null;
+
     if (deployedIndex < 0) {
       if (isPlayer) this.playerAnimating = true;
       else this.enemyAnimating = true;
@@ -1171,7 +1640,13 @@ export class BattleScene implements Scene {
       );
     }
 
+    if (targetRig3D) {
+      targetRig3D.setPose('guard');
+      this.setRig3DFlash(targetRig3D, 0.88);
+    }
+
     const targetScale = deployedIndex >= 0 ? this.playerScale * 0.76 : isPlayer ? this.playerScale : this.enemyScale;
+    const rig3DBaseScale = this.getRig3DWorldScale(targetScale, targetRig3DMeta);
     const groundedY = home.y;
     const direction = isPlayer ? -1 : 1;
     const knockback = strongHit ? 0.24 : 0.13;
@@ -1190,6 +1665,14 @@ export class BattleScene implements Scene {
           1
         );
         matHandle?.setFlash(Math.max(0, 0.92 * Math.max(0, 1 - t * 2.2)));
+
+        if (targetRig3D && targetRig3DHome) {
+          targetRig3D.group.position.x =
+            targetRig3DHome.x + direction * knockback * env + jitter * 0.75;
+          targetRig3D.group.position.y = targetRig3DHome.y;
+          targetRig3D.group.scale.setScalar(rig3DBaseScale);
+          this.setRig3DFlash(targetRig3D, Math.max(0, 0.88 * Math.max(0, 1 - t * 2.2)));
+        }
       },
       () => {
         if (this.exited) return;
@@ -1200,6 +1683,16 @@ export class BattleScene implements Scene {
         mesh.position.set(home.x, groundedY, home.z);
         mesh.scale.setScalar(targetScale);
         matHandle?.setFlash(0);
+        if (targetRig3D && targetRig3DHome) {
+          targetRig3D.group.position.set(
+            targetRig3DHome.x,
+            targetRig3DHome.y,
+            targetRig3DHome.z
+          );
+          targetRig3D.group.scale.setScalar(rig3DBaseScale);
+          targetRig3D.setPose('idle');
+          this.setRig3DFlash(targetRig3D, 0);
+        }
         onDone();
       }
     );
@@ -1320,6 +1813,21 @@ export class BattleScene implements Scene {
         };
         const targetSide = isPlayer ? 'enemy' : 'player';
 
+        const actorRig3D = deployedActorIndex >= 0
+          ? this.bossAllyRigs3D[deployedActorIndex] ?? null
+          : isPlayer ? this.playerRig3D : this.enemyRig3D;
+        const actorRig3DMeta = deployedActorIndex >= 0
+          ? this.bossAllyRig3DMeta[deployedActorIndex] ?? null
+          : isPlayer ? this.playerRig3DMeta : this.enemyRig3DMeta;
+        const actorRig3DHome = actorRig3D
+          ? {
+              x: actorRig3D.group.position.x,
+              y: actorRig3D.group.position.y,
+              z: actorRig3D.group.position.z,
+            }
+          : null;
+        const rig3DWorldScale = this.getRig3DWorldScale(baseScale, actorRig3DMeta);
+
         const groundedY = home.y;
         let animFinished = false;
         let pendingImpactReactions = 0;
@@ -1333,11 +1841,24 @@ export class BattleScene implements Scene {
           if (isPlayer) this.playerAnimating = false;
           else this.enemyAnimating = false;
           this.meleeStabMesh.visible = false;
-          mesh.visible = true;
+          if (deployedActorIndex >= 0) {
+            this.syncBossAllyVisibility(deployedActorIndex, true);
+          } else {
+            this.syncSideVisibility(ev.side);
+          }
           setAttackerOpacity(1);
           mesh.position.set(home.x, groundedY, home.z);
           mesh.scale.setScalar(baseScale);
           actorRig?.injectImpulse(isPlayer ? -0.24 : 0.24, -0.45, 0.14);
+          if (actorRig3D && actorRig3DHome) {
+            actorRig3D.group.position.set(
+              actorRig3DHome.x,
+              actorRig3DHome.y,
+              actorRig3DHome.z
+            );
+            actorRig3D.group.scale.setScalar(rig3DWorldScale);
+            actorRig3D.setPose('idle');
+          }
           animFinished = true;
           maybeFinishMove();
         };
@@ -1393,6 +1914,160 @@ export class BattleScene implements Scene {
 
         const fromFx = computeVfxScaleMetrics(baseScale).silhouette;
         const toFx = computeVfxScaleMetrics(targetScale).silhouette;
+
+        if (actorRig3D && actorRig3DHome) {
+          const typePal = TYPE_PALETTES[move.type];
+          const elemNum = hexToNumber(typePal.base);
+          const elemLightNum = hexToNumber(typePal.light);
+          const targetStationY = this.getGroundedY(targetSide);
+          this.orientRig3DToward(actorRig3D, target.x, target.z);
+
+          if (move.category === 'physical') {
+            let impactFired = false;
+            let dashDustFired = false;
+            const duration = 0.82;
+            actorRig3D.setPose('walk');
+
+            this.tweens.start(
+              duration,
+              (t) => {
+                if (t < 0.34) {
+                  const p = t / 0.34;
+                  const ease = 1 - Math.pow(1 - p, 2);
+                  const lunge = 0.58 * ease;
+                  actorRig3D.group.position.x = THREE.MathUtils.lerp(actorRig3DHome.x, target.x, lunge);
+                  actorRig3D.group.position.z = THREE.MathUtils.lerp(actorRig3DHome.z, target.z, lunge);
+                  actorRig3D.group.position.y =
+                    THREE.MathUtils.lerp(actorRig3DHome.y, targetStationY, lunge) +
+                    Math.sin(p * Math.PI) * 0.16;
+                  if (!dashDustFired && p >= 0.25) {
+                    dashDustFired = true;
+                    this.fx.burst(_fromPos, {
+                      count: 10,
+                      speedMin: 1.0 * fromFx,
+                      speedMax: 2.5 * fromFx,
+                      lifeMin: 0.18,
+                      lifeMax: 0.32,
+                      sizeStart: 0.22 * fromFx,
+                      sizeEnd: 0.04 * fromFx,
+                      colorHex: elemLightNum,
+                      gravity: 0.2 * fromFx,
+                      spreadScale: fromFx,
+                    });
+                  }
+                } else if (t < 0.72) {
+                  actorRig3D.setPose('attack');
+                  actorRig3D.group.position.x = THREE.MathUtils.lerp(actorRig3DHome.x, target.x, 0.58);
+                  actorRig3D.group.position.z = THREE.MathUtils.lerp(actorRig3DHome.z, target.z, 0.58);
+                  actorRig3D.group.position.y = THREE.MathUtils.lerp(actorRig3DHome.y, targetStationY, 0.58);
+                  if (t >= 0.48 && !impactFired) {
+                    impactFired = true;
+                    this.fx.playTypeMove(move.type, _fromPos, _toPos, 'physical', {
+                      power: move.power,
+                      fromGroundY: actorRig3DHome.y,
+                      toGroundY: target.y,
+                      fromScale: baseScale,
+                      toScale: targetScale,
+                    });
+                    this.fx.burst(_toPos, {
+                      count: 24,
+                      speedMin: 2.2 * toFx,
+                      speedMax: 5.4 * toFx,
+                      lifeMin: 0.18,
+                      lifeMax: 0.38,
+                      sizeStart: 0.32 * toFx,
+                      sizeEnd: 0.04 * toFx,
+                      colorHex: elemNum,
+                      gravity: 0.2 * toFx,
+                      spreadScale: toFx,
+                    });
+                    this.fx.ring(_toPos, {
+                      count: 18,
+                      radius: 0.18 * toFx,
+                      speed: 3.4 * toFx,
+                      life: 0.34,
+                      sizeStart: 0.26 * toFx,
+                      sizeEnd: 0.04 * toFx,
+                      colorHex: elemLightNum,
+                      vy: 0.4 * toFx,
+                    });
+                    resolveImpact();
+                  }
+                } else {
+                  const p = (t - 0.72) / 0.28;
+                  actorRig3D.setPose('idle');
+                  actorRig3D.group.position.x = THREE.MathUtils.lerp(
+                    THREE.MathUtils.lerp(actorRig3DHome.x, target.x, 0.58),
+                    actorRig3DHome.x,
+                    p
+                  );
+                  actorRig3D.group.position.z = THREE.MathUtils.lerp(
+                    THREE.MathUtils.lerp(actorRig3DHome.z, target.z, 0.58),
+                    actorRig3DHome.z,
+                    p
+                  );
+                  actorRig3D.group.position.y = THREE.MathUtils.lerp(
+                    THREE.MathUtils.lerp(actorRig3DHome.y, targetStationY, 0.58),
+                    actorRig3DHome.y,
+                    p
+                  );
+                }
+              },
+              finishMoveAnim
+            );
+          } else if (move.category === 'special') {
+            let fxFired = false;
+            actorRig3D.setPose('cast');
+            this.fx.ring(_fromPos, {
+              count: 14,
+              radius: 0.45 * fromFx,
+              speed: -1.1 * fromFx,
+              life: 0.26,
+              sizeStart: 0.22 * fromFx,
+              sizeEnd: 0.04 * fromFx,
+              colorHex: elemLightNum,
+              vy: 0.2 * fromFx,
+            });
+            this.tweens.start(
+              0.68,
+              (t) => {
+                const hop = t < 0.35 ? Math.sin((t / 0.35) * Math.PI) : 0;
+                actorRig3D.group.position.y = actorRig3DHome.y + hop * 0.14;
+                if (t >= 0.36 && !fxFired) {
+                  fxFired = true;
+                  this.fx.playTypeMove(move.type, _fromPos, _toPos, 'special', {
+                    power: move.power,
+                    fromGroundY: actorRig3DHome.y,
+                    toGroundY: target.y,
+                    fromScale: baseScale,
+                    toScale: targetScale,
+                  });
+                  resolveImpact();
+                }
+              },
+              finishMoveAnim
+            );
+          } else {
+            actorRig3D.setPose('cast');
+            this.fx.playTypeMove(move.type, _fromPos, _toPos, 'status', {
+              power: move.power,
+              fromGroundY: actorRig3DHome.y,
+              toGroundY: target.y,
+              fromScale: baseScale,
+              toScale: targetScale,
+            });
+            resolveImpact();
+            this.tweens.start(
+              0.46,
+              (t) => {
+                const s = 1 + Math.sin(t * Math.PI * 2) * 0.04;
+                actorRig3D.group.scale.setScalar(rig3DWorldScale * s);
+              },
+              finishMoveAnim
+            );
+          }
+          break;
+        }
 
         if (move.category === 'physical') {
           let impactFired = false;
@@ -1750,12 +2425,15 @@ export class BattleScene implements Scene {
         const mesh = isFormationAlly
           ? this.bossAllyMeshes[deployedIndex]
           : isPlayer ? this.playerMesh : this.enemyMesh;
+        const doll3D = isFormationAlly
+          ? this.bossAllyDolls3D[deployedIndex] ?? null
+          : this.getDoll3DSideSlot(ev.target);
         const home = { x: mesh.position.x, y: mesh.position.y, z: mesh.position.z };
         const baseScale = isFormationAlly
           ? this.playerScale * 0.76
           : isPlayer ? this.playerScale : this.enemyScale;
         const material = isFormationAlly
-          ? mesh.material as THREE.MeshBasicMaterial
+          ? (mesh.material as THREE.MeshBasicMaterial)
           : null;
         const matHandle = isFormationAlly
           ? null
@@ -1776,6 +2454,11 @@ export class BattleScene implements Scene {
               material.transparent = true;
               material.opacity = Math.max(0, 1 - t);
             }
+            if (doll3D) {
+              doll3D.rig.group.position.y = doll3D.homePos.y - t * baseScale * 0.32;
+              doll3D.rig.group.scale.setScalar(doll3D.currentScale * Math.max(0.05, 1 - t * 0.92));
+              this.setRig3DFlash(doll3D.rig, Math.min(0.85, t * 1.4));
+            }
             if (!isFormationAlly) {
               this.stage.setShadowScale(ev.target, 1 - t * 0.8, t < 0.9);
             }
@@ -1788,7 +2471,18 @@ export class BattleScene implements Scene {
             mesh.position.set(home.x, home.y, home.z);
             if (matHandle) matHandle.setDissolve(0);
             if (material) material.opacity = 1;
-            if (!isFormationAlly) this.stage.setShadowScale(ev.target, 1, false);
+            if (doll3D) {
+              doll3D.rig.group.visible = false;
+              doll3D.rig.group.position.copy(doll3D.homePos);
+              doll3D.rig.group.scale.setScalar(doll3D.currentScale);
+              this.setRig3DFlash(doll3D.rig, 0);
+            }
+            if (isFormationAlly) {
+              this.setBossAllyVisualVisible(deployedIndex, false);
+            } else {
+              this.setSideVisualVisible(ev.target, false);
+              this.stage.setShadowScale(ev.target, 1, false);
+            }
             done();
           }
         );
@@ -1800,23 +2494,34 @@ export class BattleScene implements Scene {
         const mesh = isPlayer ? this.playerMesh : this.enemyMesh;
         const matHandle = isPlayer ? this.playerMatHandle : this.enemyMatHandle;
         const baseScale = isPlayer ? this.playerScale : this.enemyScale;
+        const doll3D = this.getDoll3DSideSlot(ev.side);
 
         if (isPlayer) this.playerAnimating = true;
         else this.enemyAnimating = true;
         matHandle.setFlash(0);
+        if (doll3D) this.setRig3DFlash(doll3D.rig, 0);
 
         this.tweens.start(
           0.25,
           (t) => {
             matHandle.setFlash(Math.min(1, t * 2));
-            mesh.scale.setScalar(baseScale * Math.max(0.08, 1 - t));
+            const factor = Math.max(0.08, 1 - t);
+            mesh.scale.setScalar(baseScale * factor);
+            if (doll3D) {
+              this.setRig3DFlash(doll3D.rig, Math.min(1, t * 2));
+              doll3D.rig.group.scale.setScalar(doll3D.currentScale * factor);
+            }
           },
           () => {
             if (this.exited) return;
             if (isPlayer) this.playerAnimating = false;
             else this.enemyAnimating = false;
-            mesh.visible = false;
             matHandle.setFlash(0);
+            if (doll3D) {
+              this.setRig3DFlash(doll3D.rig, 0);
+              doll3D.rig.group.scale.setScalar(doll3D.currentScale);
+            }
+            this.setSideVisualVisible(ev.side, false);
             this.stage.setShadowScale(ev.side, 1, false);
             done();
           }
@@ -1868,7 +2573,7 @@ export class BattleScene implements Scene {
           },
           () => {
             if (this.exited) return;
-            this.enemyMesh.visible = false;
+            this.setSideVisualVisible('enemy', false);
             this.stage.setShadowScale('enemy', 0.5, true);
             this.capsuleMesh.position.set(
               ENEMY_STATION_POS.x,
@@ -2014,7 +2719,7 @@ export class BattleScene implements Scene {
                     spreadScale: enemyFx,
                   });
                   this.capsuleMesh.visible = false;
-                  this.enemyMesh.visible = true;
+                  this.setSideVisualVisible('enemy', true);
                   this.stage.setShadowScale('enemy', 1, true);
                   done();
                 }
@@ -2147,12 +2852,13 @@ export class BattleScene implements Scene {
 
         const startSoloVictoryShowcase = () => {
           const activePlayer = this.engine.getActive('player');
-          this.enemyMesh.visible = false;
+          this.playerVictoryShowcase = true;
+          this.setSideVisualVisible('enemy', false);
           this.meleeStabMesh.visible = false;
           if (this.trainerMesh) this.trainerMesh.visible = false;
 
           // Showcase player's SoulDoll from front view while camera orbits her alone
-          this.playerMesh.visible = true;
+          this.setSideVisualVisible('player', true);
           this.playerMatHandle.setOpacity(1);
           this.playerMatHandle.setDissolve(0);
           this.playerMatHandle.setFlash(0);
@@ -2164,6 +2870,14 @@ export class BattleScene implements Scene {
           if (frontAnchor) this.playerRig.setAnchor(frontAnchor);
           this.applyIdleSheet('player', 'front');
           this.playerRig.injectImpulse(0, 0.55, 0.24);
+          if (this.playerDoll3D) {
+            this.playerDoll3D.rig.setPose('cast');
+            this.setRig3DFlash(this.playerDoll3D.rig, 0);
+            this.playerDoll3D.rig.group.rotation.y = computeBattleDoll3DFacingYaw(
+              this.playerDoll3D.homePos,
+              this.game.cameraRig.camera.position
+            );
+          }
 
           const pFx = computeVfxScaleMetrics(this.playerScale).silhouette;
           _fromPos.set(
@@ -2344,6 +3058,33 @@ export class BattleScene implements Scene {
       if (this.trainerMesh && this.trainerMesh.visible) {
         this.trainerMesh.scale.setScalar(this.enemyScale * 0.85);
       }
+      if (this.playerDoll3D) {
+        this.playerDoll3D.currentScale = this.computeDoll3DScaleForSide(
+          'player',
+          this.playerDoll3D.scaleMultiplier
+        );
+        if (!this.playerAnimating) {
+          this.playerDoll3D.rig.group.scale.setScalar(this.playerDoll3D.currentScale);
+        }
+      }
+      if (this.enemyDoll3D) {
+        this.enemyDoll3D.currentScale = this.computeDoll3DScaleForSide(
+          'enemy',
+          this.enemyDoll3D.scaleMultiplier
+        );
+        if (!this.enemyAnimating) {
+          this.enemyDoll3D.rig.group.scale.setScalar(this.enemyDoll3D.currentScale);
+        }
+      }
+      for (const allySlot of this.bossAllyDolls3D) {
+        if (!allySlot) continue;
+        allySlot.currentScale = this.computeDoll3DScaleForSide(
+          'player',
+          allySlot.scaleMultiplier,
+          0.76
+        );
+        allySlot.rig.group.scale.setScalar(allySlot.currentScale);
+      }
     }
 
     this.battleCamera.update(dt);
@@ -2368,6 +3109,17 @@ export class BattleScene implements Scene {
       if (this.enemyMesh.visible) {
         this.enemyRig.update(scaledDt);
       }
+      if (this.playerDoll3D?.rig.group.visible) {
+        this.playerDoll3D.rig.update(scaledDt);
+      }
+      if (this.enemyDoll3D?.rig.group.visible) {
+        this.enemyDoll3D.rig.update(scaledDt);
+      }
+      for (const allySlot of this.bossAllyDolls3D) {
+        if (allySlot?.rig.group.visible) {
+          allySlot.rig.update(scaledDt);
+        }
+      }
       this.tickIdleAnimation('player', scaledDt);
       this.tickIdleAnimation('enemy', scaledDt);
     }
@@ -2382,6 +3134,21 @@ export class BattleScene implements Scene {
       this.playerRig.applyToMesh(this.playerMesh, this.playerMatHandle);
     }
 
+    if (this.playerDoll3D?.rig.group.visible) {
+      if (!this.playerAnimating) {
+        this.playerDoll3D.rig.group.position.copy(this.playerDoll3D.homePos);
+        this.playerDoll3D.rig.group.scale.setScalar(this.playerDoll3D.currentScale);
+      }
+      if (this.playerVictoryShowcase) {
+        this.playerDoll3D.rig.group.rotation.y = computeBattleDoll3DFacingYaw(
+          this.playerDoll3D.homePos,
+          _camPos
+        );
+      } else if (!this.playerAnimating) {
+        this.playerDoll3D.rig.group.rotation.set(0, this.playerDoll3D.homeYaw, 0);
+      }
+    }
+
     if (this.enemyMesh.visible) {
       if (!this.enemyAnimating) {
         this.enemyMesh.position.y = this.getGroundedY('enemy') + this.getWildHoverOffsetY();
@@ -2389,6 +3156,16 @@ export class BattleScene implements Scene {
       }
       this.enemyMesh.lookAt(_camPos.x, this.enemyMesh.position.y, _camPos.z);
       this.enemyRig.applyToMesh(this.enemyMesh, this.enemyMatHandle);
+    }
+
+    if (this.enemyDoll3D?.rig.group.visible && !this.enemyAnimating) {
+      this.enemyDoll3D.rig.group.position.set(
+        this.enemyDoll3D.homePos.x,
+        this.enemyDoll3D.homePos.y + this.getWildHoverOffsetY(),
+        this.enemyDoll3D.homePos.z
+      );
+      this.enemyDoll3D.rig.group.scale.setScalar(this.enemyDoll3D.currentScale);
+      this.enemyDoll3D.rig.group.rotation.set(0, this.enemyDoll3D.homeYaw, 0);
     }
 
     for (const mesh of this.bossAllyMeshes) {
@@ -2444,8 +3221,23 @@ export class BattleScene implements Scene {
 
   onExit(): void {
     this.exited = true;
+    this.doll3DTokens.player += 1;
+    this.doll3DTokens.enemy += 1;
+    this.doll3DTokens.bossAlly = this.doll3DTokens.bossAlly.map((t) => t + 1);
     this.unsubCreatureLoad?.();
     this.unsubCreatureLoad = null;
+    this.unsub3DRegistry?.();
+    this.unsub3DRegistry = null;
+    this.disposeSideDoll3D('player');
+    this.disposeSideDoll3D('enemy');
+    for (let i = 0; i < this.bossAllyDolls3D.length; i++) {
+      const slot = this.bossAllyDolls3D[i];
+      if (slot) {
+        this.scene.remove(slot.rig.group);
+        slot.loaded.dispose();
+        this.bossAllyDolls3D[i] = null;
+      }
+    }
     this.game.renderer.canvas.removeEventListener('pointerdown', this.handleStageTap);
     this.tweens.clear();
     this.game.battleTransition.hide();

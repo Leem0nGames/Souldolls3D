@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { createRng } from '../core/Rng.ts';
 import type { FxQualityTier } from '../domain/FxPool.ts';
 import { HEIGHT_UNIT } from '../domain/TerrainRules.ts';
@@ -538,15 +539,30 @@ export class BattleStage {
   private qualityTier: FxQualityTier = 'high';
   private shadowsEnabled = true;
   private ambientParticlesEnabled = true;
+  private targetScene: THREE.Scene;
   private isCave = false;
 
   constructor(
     scene: THREE.Scene,
     assets: AssetProvider,
     biome: BattleBiome,
-    isBoss: boolean
+    isBoss: boolean,
+    webglRenderer?: THREE.WebGLRenderer
   ) {
+    this.targetScene = scene;
     const theme = getBiomeTheme(biome, isBoss);
+
+    if (webglRenderer) {
+      try {
+        const pmrem = new THREE.PMREMGenerator(webglRenderer);
+        const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+        scene.environment = envTex;
+        this.disposables.track(envTex);
+        pmrem.dispose();
+      } catch {
+        // Ignore IBL fallback failures in headless/software contexts
+      }
+    }
 
     // Sky gradient + balanced atmospheric fog (keeps SoulDolls crisp & contrasty)
     const skyTex = createGradientSkyTexture(theme.skyTop, theme.skyBottom);
@@ -1165,6 +1181,7 @@ export class BattleStage {
   }
 
   dispose(): void {
+    this.targetScene.environment = null;
     this.sunLight.shadow.map?.dispose();
     this.disposables.disposeAll();
   }
